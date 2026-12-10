@@ -1,0 +1,11 @@
+{
+  "name": "deltasol-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "RESOL DeltaSol MX instellingen <-> MQTT (Home Assistant)",
+  "main": "bridge.js",
+  "dependencies": {
+    "mqtt": "^5.10.0",
+    "resol-vbus": "0.29.0"
+  }
+}

@@ -1,0 +1,29 @@
+name: DeltaSol MX Bridge
+version: "0.1.0"
+slug: deltasol_bridge
+description: Instellingen van de RESOL DeltaSol MX lezen (en optioneel schrijven) via de KM2, als MQTT-entiteiten.
+url: https://github.com/vermeerschn/ha-deltasol-bridge
+arch:
+  - amd64
+  - aarch64
+init: false
+startup: application
+boot: auto
+services:
+  - mqtt:need
+options:
+  km2_host: ""
+  km2_poort: 7053
+  km2_wachtwoord: ""
+  lees_interval_minuten: 10
+  schrijven_toegestaan: false
+  permanent_opslaan: false
+  min_seconden_tussen_schrijven: 120
+schema:
+  km2_host: str
+  km2_poort: port
+  km2_wachtwoord: password
+  lees_interval_minuten: int(1,60)
+  schrijven_toegestaan: bool
+  permanent_opslaan: bool
+  min_seconden_tussen_schrijven: int(30,3600)
