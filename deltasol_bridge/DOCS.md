@@ -12,6 +12,13 @@ en zet ze in Home Assistant als het toestel **DeltaSol MX instellingen** (via MQ
 | `number.deltasol_stooklijn_helling` | Heizkurve | 0,5 – 2,5 |
 | `number.deltasol_dagcorrectie` | dTTageskorrektur | −5 – +5 K |
 | `number.deltasol_nachtcorrectie` | dTNachtkorrektur | −10 – 0 K |
+| `number.deltasol_ketel_bijverwarmen_start` | Nachheizung_dTEin (circuit 1) | −5 – +5 K |
+| `number.deltasol_ketel_bijverwarmen_stop` | Nachheizung_dTAus (circuit 1) | 1 – 10 K |
+| `number.deltasol_warm_water_inschakeltemperatuur` | Wf1 ThBwErwaermung_TEin | 40 – 55 °C |
+| `number.deltasol_warm_water_uitschakeltemperatuur` | Wf1 ThBwErwaermung_TAus | 45 – 65 °C |
+
+Onderlinge controles: minimale aanvoertemperatuur minstens 5 °C onder de maximale,
+ketel-start minstens 2 K onder ketel-stop, warm water aan minstens 5 °C onder warm water uit.
 
 Plus diagnose: Status, Laatst gelezen, Laatste wijziging, Schrijven toegestaan.
 
@@ -35,3 +42,8 @@ Instellingen voor de haarden, de ketelbeveiliging of oververhitting staan bewust
 - Elke wijziging komt in het log van de app en in `/data/schrijflog.jsonl` (oude en nieuwe waarde).
 - De verbinding met de KM2 is telkens maar enkele seconden open. Een script of RPT kan dus nog verbinden,
   maar niet op exact hetzelfde moment.
+
+## Versies
+
+- **0.1.1**: warm water (ketel aan/uit) en ketel-bijverwarming toegevoegd, onderlinge controles, log in lokale tijd, `build.yaml` vervangen.
+- **0.1.0**: eerste versie.

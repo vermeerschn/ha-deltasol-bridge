@@ -1,7 +1,7 @@
-ARG BUILD_FROM
-FROM ${BUILD_FROM}
+ARG BUILD_ARCH=amd64
+FROM ghcr.io/home-assistant/${BUILD_ARCH}-base:latest
 
-RUN apk add --no-cache nodejs npm
+RUN apk add --no-cache nodejs npm tzdata
 
 WORKDIR /app
 COPY package.json /app/

@@ -25,10 +25,26 @@ const INSTELLINGEN = [
     { key: 'Heizkurve', slug: 'stooklijn_helling', naam: 'Stooklijn helling', min: 0.5, max: 2.5, step: 0.1, eenheid: null, schaal: 10, icon: 'mdi:chart-line' },
     { key: 'dTTageskorrektur', slug: 'dagcorrectie', naam: 'Dagcorrectie', min: -5, max: 5, step: 0.5, eenheid: 'K', schaal: 10, icon: 'mdi:weather-sunny' },
     { key: 'dTNachtkorrektur', slug: 'nachtcorrectie', naam: 'Nachtcorrectie', min: -10, max: 0, step: 0.5, eenheid: 'K', schaal: 10, icon: 'mdi:weather-night' },
+
+    // Gasketel als bijverwarming voor verwarmingscircuit 1 (t.o.v. de gevraagde aanvoertemperatuur, voeler S4)
+    { key: 'NhDTEin', id: 'Heizung_Heizkreis1_Nachheizung_dTEin', slug: 'ketel_bijverwarmen_start', naam: 'Ketel bijverwarmen start (marge)', min: -5, max: 5, step: 0.5, eenheid: 'K', schaal: 10, icon: 'mdi:fire' },
+    { key: 'NhDTAus', id: 'Heizung_Heizkreis1_Nachheizung_dTAus', slug: 'ketel_bijverwarmen_stop', naam: 'Ketel bijverwarmen stop (marge)', min: 1, max: 10, step: 0.5, eenheid: 'K', schaal: 10, icon: 'mdi:fire-off' },
+
+    // Warm water door de gasketel (verwarmingsfunctie 1)
+    { key: 'BwTEin', id: 'Heizung_Wf1_ThBwErwaermung_TEin', slug: 'warm_water_inschakeltemperatuur', naam: 'Warm water ketel aan onder', min: 40, max: 55, step: 0.5, eenheid: '°C', schaal: 10, icon: 'mdi:water-thermometer', temperatuur: true },
+    { key: 'BwTAus', id: 'Heizung_Wf1_ThBwErwaermung_TAus', slug: 'warm_water_uitschakeltemperatuur', naam: 'Warm water ketel uit boven', min: 45, max: 65, step: 0.5, eenheid: '°C', schaal: 10, icon: 'mdi:water-thermometer-outline', temperatuur: true },
+];
+
+// Onderlinge controles: "laag" moet minstens "marge" (in de eenheid van de instelling) onder "hoog" blijven.
+const REGELS = [
+    { laag: 'TVorlaufMin', hoog: 'TVorlaufMax', marge: 5 },
+    { laag: 'NhDTEin', hoog: 'NhDTAus', marge: 2 },
+    { laag: 'BwTEin', hoog: 'BwTAus', marge: 5 },
 ];
 
 const MX_ADRES = 0x7E11;
 const PREFIX = 'Heizung_Heizkreis1_';
+const VERSIE = '0.1.1';
 const BASIS = 'deltasol_bridge';
 const T_BRIDGE = `${BASIS}/bridge`;     // online/offline van de bridge zelf (MQTT last will)
 const T_KM2 = `${BASIS}/km2`;           // online/offline: laatste contact met de KM2 gelukt?
@@ -55,7 +71,8 @@ const opties = leesOpties();
 const DATA_DIR = process.env.DATA_DIR || '/data';
 
 function log(...a) {
-    console.log(new Date().toISOString().replace('T', ' ').slice(0, 19), ...a);
+    // lokale tijd (de app krijgt de tijdzone van Home Assistant via de omgevingsvariabele TZ)
+    console.log(new Date().toLocaleString('sv-SE'), ...a);
 }
 
 if (!opties.host) {
@@ -77,7 +94,7 @@ async function laadTabellen() {
         perVersie.push(new Map(opt._getAdjustableValues().map((v) => [v.id, v])));
     }
     for (const s of INSTELLINGEN) {
-        const id = PREFIX + s.key;
+        const id = s.id || PREFIX + s.key;
         const treffers = perVersie.map((m) => m.get(id)).filter(Boolean);
         if (!treffers.length) throw new Error(`${id} staat niet in de tabellen van resol-vbus`);
         s.id = id;
@@ -155,7 +172,7 @@ const toestel = {
     name: 'DeltaSol MX instellingen',
     manufacturer: 'RESOL',
     model: 'DeltaSol MX (via KM2)',
-    sw_version: '0.1.0',
+    sw_version: VERSIE,
 };
 
 function snake(s) {
@@ -262,6 +279,15 @@ async function verwerkOpdracht(s, payload) {
     if (!Number.isFinite(v)) return weiger(s, `"${payload}" is geen getal`);
     if (v < s.min || v > s.max) return weiger(s, `${v} ligt buiten ${s.min} .. ${s.max}`);
     const nieuw = Math.round(v * s.schaal);
+    for (const r of REGELS.filter((x) => x.laag === s.key || x.hoog === s.key)) {
+        const ander = INSTELLINGEN.find((x) => x.key === (r.laag === s.key ? r.hoog : r.laag));
+        if (ander.waarde === null) return weiger(s, `waarde van "${ander.naam}" nog niet gelezen`);
+        const laag = r.laag === s.key ? nieuw : ander.waarde;
+        const hoog = r.hoog === s.key ? nieuw : ander.waarde;
+        if (hoog - laag < r.marge * s.schaal) {
+            return weiger(s, `moet minstens ${r.marge}${s.eenheid ? ' ' + s.eenheid : ''} ${r.laag === s.key ? 'onder' : 'boven'} "${ander.naam}" (${fmt(ander, ander.waarde)}) blijven`);
+        }
+    }
     if (s.waarde === nieuw) { publiceerWaarde(s); return; }
 
     const sindsVorige = (Date.now() - s.laatstGeschreven) / 1000;
