@@ -33,7 +33,14 @@ Instellingen voor de haarden, de ketelbeveiliging of oververhitting staan bewust
 | `lees_interval_minuten` | hoe vaak de waarden opnieuw gelezen worden |
 | `schrijven_toegestaan` | **uit** = enkel lezen; wijzigingen in Home Assistant worden geweigerd |
 | `permanent_opslaan` | **uit** = wijziging geldt tot een herstart van de regelaar; **aan** = permanent |
-| `min_seconden_tussen_schrijven` | minimale tijd tussen twee wijzigingen van dezelfde instelling |
+| `min_seconden_tussen_schrijven` | minimale tijd tussen twee schrijfacties voor dezelfde instelling; een snellere wijziging wordt uitgesteld, niet geweigerd |
+
+## Wijzigen
+
+Een nieuwe waarde verschijnt meteen in Home Assistant (Status: "Wordt doorgegeven …"). De bridge schrijft pas
+als er 4 seconden geen nieuwe waarde voor die instelling kwam, en dan enkel de laatste. Zet je de waarde terug
+op wat al op de regelaar staat, dan vervalt de wachtende wijziging. Mislukt het schrijven, dan springt de
+waarde terug naar wat de regelaar echt heeft.
 
 ## Veiligheid
 
@@ -45,5 +52,6 @@ Instellingen voor de haarden, de ketelbeveiliging of oververhitting staan bewust
 
 ## Versies
 
+- **0.1.2**: wijzigingen worden meteen getoond, gebundeld en zo nodig uitgesteld in plaats van geweigerd; log in Europese tijdnotatie.
 - **0.1.1**: warm water (ketel aan/uit) en ketel-bijverwarming toegevoegd, onderlinge controles, log in lokale tijd, `build.yaml` vervangen.
 - **0.1.0**: eerste versie.

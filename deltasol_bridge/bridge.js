@@ -44,7 +44,7 @@ const REGELS = [
 
 const MX_ADRES = 0x7E11;
 const PREFIX = 'Heizung_Heizkreis1_';
-const VERSIE = '0.1.1';
+const VERSIE = '0.1.2';
 const BASIS = 'deltasol_bridge';
 const T_BRIDGE = `${BASIS}/bridge`;     // online/offline van de bridge zelf (MQTT last will)
 const T_KM2 = `${BASIS}/km2`;           // online/offline: laatste contact met de KM2 gelukt?
@@ -72,7 +72,9 @@ const DATA_DIR = process.env.DATA_DIR || '/data';
 
 function log(...a) {
     // lokale tijd (de app krijgt de tijdzone van Home Assistant via de omgevingsvariabele TZ)
-    console.log(new Date().toLocaleString('sv-SE'), ...a);
+    const d = new Date();
+    const t = (n) => String(n).padStart(2, '0');
+    console.log(`${d.getFullYear()}-${t(d.getMonth() + 1)}-${t(d.getDate())} ${t(d.getHours())}:${t(d.getMinutes())}:${t(d.getSeconds())}`, ...a);
 }
 
 if (!opties.host) {
@@ -102,6 +104,9 @@ async function laadTabellen() {
         s.toegelatenIndices = treffers.map((t) => t.index);
         s.waarde = null;           // laatst gelezen ruwe waarde
         s.laatstGeschreven = 0;    // tijdstip (ms) van de laatste schrijfpoging
+        s.gewenst = null;          // gevraagde ruwe waarde die nog geschreven moet worden
+        s.timer = null;
+        s.bezig = false;
     }
 }
 
@@ -230,9 +235,15 @@ function zetStatus(tekst) {
     publiceer(`${BASIS}/status`, String(tekst).slice(0, 250));
 }
 
+// De waarde die Home Assistant toont: een gevraagde (nog niet geschreven) waarde gaat voor.
+function getoond(s) {
+    return s.gewenst !== null ? s.gewenst : s.waarde;
+}
+
 function publiceerWaarde(s) {
-    if (s.waarde === null) return;
-    publiceer(`${BASIS}/${s.key}/state`, String(s.waarde / s.schaal));
+    const w = getoond(s);
+    if (w === null) return;
+    publiceer(`${BASIS}/${s.key}/state`, String(w / s.schaal));
 }
 
 function fmt(s, ruw) {
@@ -253,7 +264,7 @@ async function leesAlles() {
         for (const s of INSTELLINGEN) publiceerWaarde(s);
         publiceer(T_KM2, 'online');
         publiceer(`${BASIS}/laatst_gelezen`, new Date().toISOString());
-        zetStatus('OK');
+        if (!INSTELLINGEN.some((s) => s.gewenst !== null)) zetStatus('OK');
         log('Gelezen:', INSTELLINGEN.map((s) => `${s.key}=${fmt(s, s.waarde)}`).join(', '));
     } catch (e) {
         publiceer(T_KM2, 'offline');
@@ -264,14 +275,21 @@ async function leesAlles() {
 
 // ---------------------------------------------------------------------------------------------
 // Schrijven
+//
+// Een opdracht uit Home Assistant wordt meteen gecontroleerd en meteen getoond, maar pas
+// geschreven als er WACHT_NA_LAATSTE_KLIK ms geen nieuwe opdracht voor die instelling kwam.
+// Enkel de laatste waarde wordt geschreven. Komt ze te snel na de vorige schrijfactie, dan
+// wordt ze uitgesteld (niet geweigerd) tot min_seconden_tussen_schrijven voorbij is.
 // ---------------------------------------------------------------------------------------------
+const WACHT_NA_LAATSTE_KLIK = 4000;
+
 function weiger(s, reden) {
     log(`Geweigerd (${s.key}): ${reden}`);
     zetStatus(`Geweigerd: ${s.naam}: ${reden}`);
-    publiceerWaarde(s);   // zet de entiteit in Home Assistant terug op de echte waarde
+    publiceerWaarde(s);   // zet de entiteit in Home Assistant terug
 }
 
-async function verwerkOpdracht(s, payload) {
+function verwerkOpdracht(s, payload) {
     const v = Number(String(payload).trim().replace(',', '.'));
     if (!opties.schrijven) {
         return weiger(s, 'schrijven staat uit in de app-configuratie');
@@ -281,50 +299,88 @@ async function verwerkOpdracht(s, payload) {
     const nieuw = Math.round(v * s.schaal);
     for (const r of REGELS.filter((x) => x.laag === s.key || x.hoog === s.key)) {
         const ander = INSTELLINGEN.find((x) => x.key === (r.laag === s.key ? r.hoog : r.laag));
-        if (ander.waarde === null) return weiger(s, `waarde van "${ander.naam}" nog niet gelezen`);
-        const laag = r.laag === s.key ? nieuw : ander.waarde;
-        const hoog = r.hoog === s.key ? nieuw : ander.waarde;
+        const andereWaarde = getoond(ander);
+        if (andereWaarde === null) return weiger(s, `waarde van "${ander.naam}" nog niet gelezen`);
+        const laag = r.laag === s.key ? nieuw : andereWaarde;
+        const hoog = r.hoog === s.key ? nieuw : andereWaarde;
         if (hoog - laag < r.marge * s.schaal) {
-            return weiger(s, `moet minstens ${r.marge}${s.eenheid ? ' ' + s.eenheid : ''} ${r.laag === s.key ? 'onder' : 'boven'} "${ander.naam}" (${fmt(ander, ander.waarde)}) blijven`);
+            return weiger(s, `moet minstens ${r.marge}${s.eenheid ? ' ' + s.eenheid : ''} ${r.laag === s.key ? 'onder' : 'boven'} "${ander.naam}" (${fmt(ander, andereWaarde)}) blijven`);
         }
     }
-    if (s.waarde === nieuw) { publiceerWaarde(s); return; }
 
-    const sindsVorige = (Date.now() - s.laatstGeschreven) / 1000;
-    if (sindsVorige < opties.minSecTussenSchrijven) {
-        return weiger(s, `te snel na de vorige wijziging (wacht nog ${Math.ceil(opties.minSecTussenSchrijven - sindsVorige)} s)`);
+    if (nieuw === s.waarde && !s.bezig) {
+        // terug naar de waarde die al op de regelaar staat: een eventuele wachtende wijziging vervalt
+        if (s.gewenst !== null) {
+            s.gewenst = null;
+            clearTimeout(s.timer);
+            s.timer = null;
+            log(`Wachtende wijziging geannuleerd (${s.key}): blijft ${fmt(s, s.waarde)}`);
+            zetStatus('OK');
+        }
+        publiceerWaarde(s);
+        return;
     }
-    s.laatstGeschreven = Date.now();
 
+    s.gewenst = nieuw;
+    publiceerWaarde(s);
+    planSchrijven(s);
+}
+
+function planSchrijven(s) {
+    clearTimeout(s.timer);
+    const volgendeToegelaten = s.laatstGeschreven + opties.minSecTussenSchrijven * 1000;
+    const wachtMs = Math.max(WACHT_NA_LAATSTE_KLIK, volgendeToegelaten - Date.now());
+    const sec = Math.ceil(wachtMs / 1000);
+    zetStatus(`Wordt doorgegeven: ${s.naam} ${fmt(s, s.waarde)} -> ${fmt(s, s.gewenst)} (over ${sec} s)`);
+    s.timer = setTimeout(() => { s.timer = null; schrijf(s); }, wachtMs);
+}
+
+async function schrijf(s) {
+    const doel = s.gewenst;
+    if (doel === null) return;
+    s.bezig = true;
+    s.laatstGeschreven = Date.now();
     try {
         const r = await inWachtrij(() => metKm2(async (ctx) => {
             const index = await indexVan(ctx, s);
             const oud = await leesRuw(ctx, index);
-            if (oud === nieuw) return { oud, terug: oud, geschreven: false, index };
-            const w = await ctx.customizer.transceiveValue({ valueIndex: index }, nieuw,
+            if (oud === doel) return { oud, terug: oud, geschreven: false, index };
+            const w = await ctx.customizer.transceiveValue({ valueIndex: index }, doel,
                 { action: 'set', actionOptions: { save: opties.opslaan } }, ctx.state);
             if (!w) throw new Error('geen bevestiging van de regelaar');
             const terug = await leesRuw(ctx, index);
             return { oud, terug, geschreven: true, index };
         }));
         s.waarde = r.terug;
-        publiceerWaarde(s);
         publiceer(T_KM2, 'online');
-        if (!r.geschreven) { zetStatus('OK'); return; }
+        const ok = r.terug === doel;
 
-        const ok = r.terug === nieuw;
-        const regel = {
-            tijd: new Date().toISOString(), instelling: s.id, index: r.index,
-            oud: r.oud, nieuw, teruggelezen: r.terug, opgeslagen: opties.opslaan, ok,
-        };
-        fs.appendFileSync(path.join(DATA_DIR, 'schrijflog.jsonl'), JSON.stringify(regel) + '\n');
-        const tekst = `${s.naam}: ${fmt(s, r.oud)} -> ${fmt(s, r.terug)}${opties.opslaan ? ' (permanent)' : ' (tijdelijk)'}`;
-        publiceer(`${BASIS}/laatste_wijziging`, tekst.slice(0, 250));
-        zetStatus(ok ? 'OK' : `Afwijkend na schrijven: ${tekst}`);
-        log(ok ? 'Geschreven:' : 'AFWIJKEND:', tekst);
+        if (r.geschreven) {
+            const regel = {
+                tijd: new Date().toISOString(), instelling: s.id, index: r.index,
+                oud: r.oud, nieuw: doel, teruggelezen: r.terug, opgeslagen: opties.opslaan, ok,
+            };
+            fs.appendFileSync(path.join(DATA_DIR, 'schrijflog.jsonl'), JSON.stringify(regel) + '\n');
+            const tekst = `${s.naam}: ${fmt(s, r.oud)} -> ${fmt(s, r.terug)}${opties.opslaan ? ' (permanent)' : ' (tijdelijk)'}`;
+            publiceer(`${BASIS}/laatste_wijziging`, tekst.slice(0, 250));
+            log(ok ? 'Geschreven:' : 'AFWIJKEND:', tekst);
+            if (!ok) zetStatus(`Afwijkend na schrijven: ${tekst}`);
+        }
+
+        if (s.gewenst === doel) {
+            // niets nieuws gevraagd tijdens het schrijven
+            s.gewenst = null;
+            if (ok) zetStatus('OK');
+        } else if (s.gewenst !== null) {
+            // tijdens het schrijven werd al een nieuwe waarde gevraagd
+            planSchrijven(s);
+        }
     } catch (e) {
+        s.gewenst = null;
         zetStatus(`Fout bij schrijven: ${e.message}`);
         log(`Fout bij schrijven (${s.key}):`, e.message);
+    } finally {
+        s.bezig = false;
         publiceerWaarde(s);
     }
 }
