@@ -20,6 +20,22 @@ en zet ze in Home Assistant als het toestel **DeltaSol MX instellingen** (via MQ
 Onderlinge controles: minimale aanvoertemperatuur minstens 5 °C onder de maximale,
 ketel-start minstens 2 K onder ketel-stop, warm water aan minstens 5 °C onder warm water uit.
 
+### Warmwaterschema (weekschakelklok 1)
+
+| Entiteit | Betekenis |
+|---|---|
+| `select.deltasol_warm_water_weekdagen_begin` / `_einde` | periode maandag tot vrijdag |
+| `select.deltasol_warm_water_weekend_begin` / `_einde` | periode zaterdag en zondag |
+
+Tijden per kwartier (begin 00:00 – 23:45, einde 00:15 – 24:00). Het begin moet vóór het einde liggen;
+wil je de periode verschuiven, pas dan eerst de kant aan die de periode groter maakt.
+Begin en einde worden altijd samen geschreven, voor alle dagen van de groep.
+
+De app past enkel de **eerste periode** aan, en enkel als elke dag van de groep precies één periode heeft
+en alle dagen gelijk zijn. Staat er op de regelaar een ingewikkelder schema (bv. ook een periode 's ochtends,
+of een andere tijd op woensdag), dan toont de app de eerste periode maar weigert ze wijzigingen:
+pas het dan op de regelaar zelf aan. De app controleert ook of de warmwaterfunctie echt klok 1 gebruikt.
+
 Plus diagnose: Status, Laatst gelezen, Laatste wijziging, Schrijven toegestaan.
 
 Instellingen voor de haarden, de ketelbeveiliging of oververhitting staan bewust **niet** in de lijst.
@@ -52,6 +68,7 @@ waarde terug naar wat de regelaar echt heeft.
 
 ## Versies
 
+- **0.1.3**: warmwaterschema (begin en einde voor weekdagen en weekend) lezen en aanpassen.
 - **0.1.2**: wijzigingen worden meteen getoond, gebundeld en zo nodig uitgesteld in plaats van geweigerd; log in Europese tijdnotatie.
 - **0.1.1**: warm water (ketel aan/uit) en ketel-bijverwarming toegevoegd, onderlinge controles, log in lokale tijd, `build.yaml` vervangen.
 - **0.1.0**: eerste versie.

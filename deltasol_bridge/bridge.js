@@ -42,9 +42,22 @@ const REGELS = [
     { laag: 'BwTEin', hoog: 'BwTAus', marge: 5 },
 ];
 
+// ---------------------------------------------------------------------------------------------
+// Warmwaterschema (weekschakelklok 1). Een dagschema is een blok van 12 bytes: maximaal
+// 6 periodes van 2 bytes [aan, uit] in kwartieren (0 = 00:00 .. 96 = 24:00), 0xFF = niet gebruikt.
+// De bridge past ENKEL de eerste periode aan, en enkel als elke dag van de groep precies
+// één periode heeft en alle dagen gelijk zijn. Anders: aanpassen op de regelaar zelf.
+// ---------------------------------------------------------------------------------------------
+const WW_KLOK = 1;   // de warmwaterfunctie moet deze klok gebruiken (Heizung_Wf1_SchaltuhrNr)
+const SCHEMAS = [
+    { key: 'WwWeekdagen', slug: 'warm_water_weekdagen', naam: 'Warm water weekdagen', dagen: ['Mo', 'Di', 'Mi', 'Do', 'Fr'] },
+    { key: 'WwWeekend', slug: 'warm_water_weekend', naam: 'Warm water weekend', dagen: ['Sa', 'So'] },
+];
+const KLOK_NR = { id: 'Heizung_Wf1_SchaltuhrNr', key: 'Wf1SchaltuhrNr' };
+
 const MX_ADRES = 0x7E11;
 const PREFIX = 'Heizung_Heizkreis1_';
-const VERSIE = '0.1.2';
+const VERSIE = '0.1.3';
 const BASIS = 'deltasol_bridge';
 const T_BRIDGE = `${BASIS}/bridge`;     // online/offline van de bridge zelf (MQTT last will)
 const T_KM2 = `${BASIS}/km2`;           // online/offline: laatste contact met de KM2 gelukt?
@@ -108,6 +121,45 @@ async function laadTabellen() {
         s.timer = null;
         s.bezig = false;
     }
+
+    const zoek = (id) => {
+        const treffers = perVersie.map((m) => m.get(id)).filter(Boolean);
+        if (!treffers.length) throw new Error(`${id} staat niet in de tabellen van resol-vbus`);
+        return { key: id, id, idHash: treffers[0].idHash, toegelatenIndices: treffers.map((t) => t.index) };
+    };
+    Object.assign(KLOK_NR, zoek(KLOK_NR.id), { key: KLOK_NR.key });
+    for (const sc of SCHEMAS) {
+        sc.dagInfo = {};
+        for (const dag of sc.dagen) sc.dagInfo[dag] = zoek(`Wsu${WW_KLOK}_Schaltuhr_Woche_Tag${dag}_Daten`);
+        sc.start = null;          // gelezen begin (kwartier)
+        sc.stop = null;           // gelezen einde (kwartier)
+        sc.probleem = null;       // reden waarom de bridge dit schema niet aanpast
+        sc.gewenst = null;        // { start, stop } dat nog geschreven moet worden
+        sc.laatstGeschreven = 0;
+        sc.timer = null;
+        sc.bezig = false;
+    }
+}
+
+// --- hulpfuncties voor het schema ---
+const tijd = (kw) => (kw === 96 ? '24:00' : `${String(Math.floor(kw / 4)).padStart(2, '0')}:${String((kw % 4) * 15).padStart(2, '0')}`);
+const kwartierVan = (tekst) => {
+    const m = String(tekst).trim().match(/^(\d{1,2}):(\d{2})$/);
+    if (!m) return null;
+    const h = Number(m[1]), min = Number(m[2]);
+    if (min % 15 !== 0 || h > 24 || (h === 24 && min !== 0)) return null;
+    return h * 4 + min / 15;
+};
+const BEGIN_OPTIES = Array.from({ length: 96 }, (_, i) => tijd(i));          // 00:00 .. 23:45
+const EINDE_OPTIES = Array.from({ length: 96 }, (_, i) => tijd(i + 1));      // 00:15 .. 24:00
+const periodeTekst = (p) => `${tijd(p.start)}–${tijd(p.stop)}`;
+
+// Eén periode, en de rest van het blok leeg?
+function enkelePeriode(blok) {
+    for (let i = 2; i < 12; i++) if (blok[i] !== 0xFF) return null;
+    const start = blok[0], stop = blok[1];
+    if (start >= stop || stop > 96) return null;
+    return { start, stop };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -154,6 +206,17 @@ async function leesRuw(ctx, index) {
     const r = await ctx.customizer.transceiveValue({ valueIndex: index }, null, { action: 'get' }, ctx.state);
     if (!r) throw new Error('geen antwoord bij lezen');
     return r.value;
+}
+
+// Een blok van 12 bytes lezen: 3 stukken van 4 bytes, gekozen met de subindex (bits 16..22).
+async function leesBlok(ctx, index) {
+    const blok = Buffer.alloc(12);
+    for (let sub = 0; sub < 3; sub++) {
+        const r = await ctx.connection.getValueById(MX_ADRES, index | (sub << 16), { timeout: 2000, tries: 3 });
+        if (!r || r.command !== (0x0100 | sub)) throw new Error(`geen geldig antwoord bij lezen schema (deel ${sub})`);
+        blok.writeInt32LE(r.value | 0, sub * 4);
+    }
+    return blok;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -208,6 +271,24 @@ function publiceerDiscovery() {
         publiceer(`${DISCOVERY}/number/${BASIS}/${s.slug}/config`, cfg);
     }
 
+    for (const sc of SCHEMAS) {
+        for (const [deel, label, opts, icon] of [['begin', 'begin', BEGIN_OPTIES, 'mdi:clock-start'], ['einde', 'einde', EINDE_OPTIES, 'mdi:clock-end']]) {
+            publiceer(`${DISCOVERY}/select/${BASIS}/${sc.slug}_${deel}/config`, {
+                name: `${sc.naam} ${label}`,
+                unique_id: `${BASIS}_${sc.slug}_${deel}`,
+                default_entity_id: `select.deltasol_${sc.slug}_${deel}`,
+                state_topic: `${BASIS}/${sc.key}_${deel}/state`,
+                command_topic: `${BASIS}/${sc.key}_${deel}/set`,
+                options: opts,
+                icon,
+                entity_category: 'config',
+                availability: beschikbaarheid,
+                availability_mode: 'all',
+                device: toestel,
+            });
+        }
+    }
+
     const bridgeBeschikbaar = [{ topic: T_BRIDGE }];
     publiceer(`${DISCOVERY}/sensor/${BASIS}/status/config`, {
         name: 'Status', unique_id: `${BASIS}_status`, default_entity_id: 'sensor.deltasol_bridge_status',
@@ -250,6 +331,40 @@ function fmt(s, ruw) {
     return `${(ruw / s.schaal).toFixed(1)}${s.eenheid ? ' ' + s.eenheid : ''}`;
 }
 
+function getoondSchema(sc) {
+    return sc.gewenst || (sc.start !== null ? { start: sc.start, stop: sc.stop } : null);
+}
+
+function publiceerSchema(sc) {
+    const p = getoondSchema(sc);
+    if (!p) return;
+    publiceer(`${BASIS}/${sc.key}_begin/state`, tijd(p.start));
+    publiceer(`${BASIS}/${sc.key}_einde/state`, tijd(p.stop));
+}
+
+function publiceerAlles() {
+    for (const s of INSTELLINGEN) publiceerWaarde(s);
+    for (const sc of SCHEMAS) publiceerSchema(sc);
+}
+
+const ietsWachtend = () => INSTELLINGEN.some((s) => s.gewenst !== null) || SCHEMAS.some((sc) => sc.gewenst !== null);
+
+// Schema's lezen (binnen een open KM2-verbinding)
+async function leesSchemas(ctx) {
+    const klok = await leesRuw(ctx, await indexVan(ctx, KLOK_NR));
+    for (const sc of SCHEMAS) {
+        const blokken = [];
+        for (const dag of sc.dagen) blokken.push(await leesBlok(ctx, await indexVan(ctx, sc.dagInfo[dag])));
+        const eerste = enkelePeriode(blokken[0]);
+        sc.start = eerste ? eerste.start : (blokken[0][0] < blokken[0][1] && blokken[0][1] <= 96 ? blokken[0][0] : null);
+        sc.stop = eerste ? eerste.stop : (sc.start !== null ? blokken[0][1] : null);
+        if (klok !== WW_KLOK) sc.probleem = `de warmwaterfunctie gebruikt schakelklok ${klok}, niet ${WW_KLOK}`;
+        else if (!eerste) sc.probleem = 'het schema heeft geen of meer dan één periode per dag';
+        else if (blokken.some((b) => !b.equals(blokken[0]))) sc.probleem = 'niet alle dagen van deze groep hebben hetzelfde schema';
+        else sc.probleem = null;
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Lezen
 // ---------------------------------------------------------------------------------------------
@@ -260,12 +375,14 @@ async function leesAlles() {
                 const index = await indexVan(ctx, s);
                 s.waarde = await leesRuw(ctx, index);
             }
+            await leesSchemas(ctx);
         }));
-        for (const s of INSTELLINGEN) publiceerWaarde(s);
+        publiceerAlles();
         publiceer(T_KM2, 'online');
         publiceer(`${BASIS}/laatst_gelezen`, new Date().toISOString());
-        if (!INSTELLINGEN.some((s) => s.gewenst !== null)) zetStatus('OK');
-        log('Gelezen:', INSTELLINGEN.map((s) => `${s.key}=${fmt(s, s.waarde)}`).join(', '));
+        if (!ietsWachtend()) zetStatus('OK');
+        log('Gelezen:', INSTELLINGEN.map((s) => `${s.key}=${fmt(s, s.waarde)}`).join(', ') + ', ' +
+            SCHEMAS.map((sc) => `${sc.key}=${sc.start !== null ? periodeTekst(sc) : '?'}${sc.probleem ? ` (niet aanpasbaar: ${sc.probleem})` : ''}`).join(', '));
     } catch (e) {
         publiceer(T_KM2, 'offline');
         zetStatus(`Fout bij lezen: ${e.message}`);
@@ -386,6 +503,120 @@ async function schrijf(s) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Schema schrijven. Begin en einde van een groep worden altijd samen geschreven (als paar),
+// zodat de regelaar nooit tijdelijk een ongeldige periode krijgt. Zelfde bundelen/uitstellen
+// als bij de getallen.
+// ---------------------------------------------------------------------------------------------
+function weigerSchema(sc, reden) {
+    log(`Geweigerd (${sc.key}): ${reden}`);
+    zetStatus(`Geweigerd: ${sc.naam}: ${reden}`);
+    publiceerSchema(sc);
+}
+
+function verwerkSchemaOpdracht(sc, deel, payload) {
+    if (!opties.schrijven) return weigerSchema(sc, 'schrijven staat uit in de app-configuratie');
+    if (sc.probleem) return weigerSchema(sc, `${sc.probleem}; pas dit aan op de regelaar zelf`);
+    const huidig = getoondSchema(sc);
+    if (!huidig) return weigerSchema(sc, 'schema nog niet gelezen');
+    const kw = kwartierVan(payload);
+    if (kw === null) return weigerSchema(sc, `"${payload}" is geen geldige tijd (per kwartier)`);
+    const nieuw = deel === 'begin' ? { start: kw, stop: huidig.stop } : { start: huidig.start, stop: kw };
+    if (nieuw.start >= nieuw.stop) {
+        return weigerSchema(sc, `het begin (${tijd(nieuw.start)}) moet vóór het einde (${tijd(nieuw.stop)}) liggen` +
+            (deel === 'begin' ? '; zet eerst het einde later' : '; zet eerst het begin vroeger'));
+    }
+
+    if (nieuw.start === sc.start && nieuw.stop === sc.stop && !sc.bezig) {
+        if (sc.gewenst !== null) {
+            sc.gewenst = null;
+            clearTimeout(sc.timer);
+            sc.timer = null;
+            log(`Wachtende wijziging geannuleerd (${sc.key}): blijft ${periodeTekst(sc)}`);
+            zetStatus('OK');
+        }
+        publiceerSchema(sc);
+        return;
+    }
+
+    sc.gewenst = nieuw;
+    publiceerSchema(sc);
+    planSchemaSchrijven(sc);
+}
+
+function planSchemaSchrijven(sc) {
+    clearTimeout(sc.timer);
+    const wachtMs = Math.max(WACHT_NA_LAATSTE_KLIK, sc.laatstGeschreven + opties.minSecTussenSchrijven * 1000 - Date.now());
+    zetStatus(`Wordt doorgegeven: ${sc.naam} ${periodeTekst(sc)} -> ${periodeTekst(sc.gewenst)} (over ${Math.ceil(wachtMs / 1000)} s)`);
+    sc.timer = setTimeout(() => { sc.timer = null; schrijfSchema(sc); }, wachtMs);
+}
+
+async function schrijfSchema(sc) {
+    const doel = sc.gewenst;
+    if (doel === null) return;
+    sc.bezig = true;
+    sc.laatstGeschreven = Date.now();
+    const oud = { start: sc.start, stop: sc.stop };
+    try {
+        const verslag = await inWachtrij(() => metKm2(async (ctx) => {
+            // 1. Eerst ALLE dagen lezen en controleren; pas daarna iets schrijven.
+            const klok = await leesRuw(ctx, await indexVan(ctx, KLOK_NR));
+            if (klok !== WW_KLOK) throw new Error(`de warmwaterfunctie gebruikt schakelklok ${klok}`);
+            const dagen = [];
+            for (const dag of sc.dagen) {
+                const index = await indexVan(ctx, sc.dagInfo[dag]);
+                const blok = await leesBlok(ctx, index);
+                if (!enkelePeriode(blok)) throw new Error(`${dag}: schema heeft geen of meer dan één periode`);
+                dagen.push({ dag, index, blok });
+            }
+            // 2. Per dag enkel de eerste 4 bytes (deel 0) schrijven: [begin, einde, 0xFF, 0xFF]
+            const res = [];
+            for (const d of dagen) {
+                if (d.blok[0] === doel.start && d.blok[1] === doel.stop) { res.push({ dag: d.dag, index: d.index, geschreven: false, ok: true }); continue; }
+                const deel0 = Buffer.from(d.blok.subarray(0, 4));
+                deel0[0] = doel.start;
+                deel0[1] = doel.stop;
+                const w = await ctx.connection.setValueById(MX_ADRES, d.index, deel0.readInt32LE(0), { timeout: 2000, tries: 3, save: opties.opslaan });
+                if (!w) throw new Error(`geen bevestiging van de regelaar (${d.dag})`);
+                const terug = await leesBlok(ctx, d.index);
+                const p = enkelePeriode(terug);
+                res.push({ dag: d.dag, index: d.index, geschreven: true, ok: !!p && p.start === doel.start && p.stop === doel.stop, terug: terug.toString('hex') });
+            }
+            return res;
+        }));
+        publiceer(T_KM2, 'online');
+        const ok = verslag.every((r) => r.ok);
+        if (ok) { sc.start = doel.start; sc.stop = doel.stop; }
+        if (verslag.some((r) => r.geschreven)) {
+            for (const r of verslag.filter((x) => x.geschreven)) {
+                fs.appendFileSync(path.join(DATA_DIR, 'schrijflog.jsonl'), JSON.stringify({
+                    tijd: new Date().toISOString(), instelling: `Wsu${WW_KLOK}_Tag${r.dag}`, index: r.index,
+                    oud: periodeTekst(oud), nieuw: periodeTekst(doel), teruggelezen: r.terug, opgeslagen: opties.opslaan, ok: r.ok,
+                }) + '\n');
+            }
+            const tekst = `${sc.naam}: ${periodeTekst(oud)} -> ${periodeTekst(doel)}${opties.opslaan ? ' (permanent)' : ' (tijdelijk)'}`;
+            publiceer(`${BASIS}/laatste_wijziging`, tekst.slice(0, 250));
+            log(ok ? 'Geschreven:' : 'AFWIJKEND:', tekst);
+            if (!ok) zetStatus(`Afwijkend na schrijven: ${tekst}; controleer het schema op de regelaar`);
+        }
+        if (sc.gewenst === doel) {
+            sc.gewenst = null;
+            if (ok) zetStatus('OK');
+        } else if (sc.gewenst !== null) {
+            planSchemaSchrijven(sc);
+        }
+        if (!ok) leesAlles();
+    } catch (e) {
+        sc.gewenst = null;
+        zetStatus(`Fout bij schrijven: ${e.message}`);
+        log(`Fout bij schrijven (${sc.key}):`, e.message);
+        leesAlles();
+    } finally {
+        sc.bezig = false;
+        publiceerSchema(sc);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Start
 // ---------------------------------------------------------------------------------------------
 async function start() {
@@ -405,7 +636,7 @@ async function start() {
             leesAlles();
             setInterval(leesAlles, opties.intervalMin * 60 * 1000);
         } else {
-            for (const s of INSTELLINGEN) publiceerWaarde(s);
+            publiceerAlles();
         }
     });
     client.on('error', (e) => log('MQTT-fout:', e.message));
@@ -415,13 +646,17 @@ async function start() {
         if (topic === `${DISCOVERY}/status`) {
             if (payload === 'online') {           // Home Assistant is herstart
                 publiceerDiscovery();
-                for (const s of INSTELLINGEN) publiceerWaarde(s);
+                publiceerAlles();
             }
             return;
         }
         const m = topic.match(new RegExp(`^${BASIS}/([^/]+)/set$`));
-        const s = m && INSTELLINGEN.find((x) => x.key === m[1]);
-        if (s) verwerkOpdracht(s, payload);
+        if (!m) return;
+        const s = INSTELLINGEN.find((x) => x.key === m[1]);
+        if (s) return verwerkOpdracht(s, payload);
+        const ms = m[1].match(/^(.+)_(begin|einde)$/);
+        const sc = ms && SCHEMAS.find((x) => x.key === ms[1]);
+        if (sc) verwerkSchemaOpdracht(sc, ms[2], payload);
     });
 }
 
