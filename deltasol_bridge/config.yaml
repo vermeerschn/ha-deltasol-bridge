@@ -1,5 +1,5 @@
 name: DeltaSol MX Bridge
-version: "0.1.3"
+version: "0.1.4"
 slug: deltasol_bridge
 description: Instellingen van de RESOL DeltaSol MX lezen (en optioneel schrijven) via de KM2, als MQTT-entiteiten.
 url: https://github.com/vermeerschn/ha-deltasol-bridge

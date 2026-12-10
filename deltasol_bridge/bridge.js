@@ -57,7 +57,7 @@ const KLOK_NR = { id: 'Heizung_Wf1_SchaltuhrNr', key: 'Wf1SchaltuhrNr' };
 
 const MX_ADRES = 0x7E11;
 const PREFIX = 'Heizung_Heizkreis1_';
-const VERSIE = '0.1.3';
+const VERSIE = '0.1.4';
 const BASIS = 'deltasol_bridge';
 const T_BRIDGE = `${BASIS}/bridge`;     // online/offline van de bridge zelf (MQTT last will)
 const T_KM2 = `${BASIS}/km2`;           // online/offline: laatste contact met de KM2 gelukt?
@@ -136,6 +136,7 @@ async function laadTabellen() {
         sc.probleem = null;       // reden waarom de bridge dit schema niet aanpast
         sc.gewenst = null;        // { start, stop } dat nog geschreven moet worden
         sc.laatstGeschreven = 0;
+        sc.verwacht = null;       // na een schrijfactie: wat de nacontrole moet terugvinden
         sc.timer = null;
         sc.bezig = false;
     }
@@ -349,6 +350,9 @@ function publiceerAlles() {
 
 const ietsWachtend = () => INSTELLINGEN.some((s) => s.gewenst !== null) || SCHEMAS.some((sc) => sc.gewenst !== null);
 
+const NACONTROLE_MS = Number(process.env.NACONTROLE_MS) || 90000;
+let nacontroleMelding = null;   // wordt na het lezen als status getoond
+
 // Schema's lezen (binnen een open KM2-verbinding)
 async function leesSchemas(ctx) {
     const klok = await leesRuw(ctx, await indexVan(ctx, KLOK_NR));
@@ -358,6 +362,17 @@ async function leesSchemas(ctx) {
         const eerste = enkelePeriode(blokken[0]);
         sc.start = eerste ? eerste.start : (blokken[0][0] < blokken[0][1] && blokken[0][1] <= 96 ? blokken[0][0] : null);
         sc.stop = eerste ? eerste.stop : (sc.start !== null ? blokken[0][1] : null);
+        if (sc.verwacht) {
+            const v = sc.verwacht;
+            sc.verwacht = null;
+            if (sc.start === v.start && sc.stop === v.stop && !blokken.some((b) => !b.equals(blokken[0]))) {
+                log(`Nacontrole OK: ${sc.naam} staat nog op ${periodeTekst(v)}`);
+            } else {
+                const melding = `Nacontrole: ${sc.naam} staat niet meer op ${periodeTekst(v)} maar op ${sc.start !== null ? periodeTekst(sc) : '?'}`;
+                log('WAARSCHUWING:', melding);
+                nacontroleMelding = melding;
+            }
+        }
         if (klok !== WW_KLOK) sc.probleem = `de warmwaterfunctie gebruikt schakelklok ${klok}, niet ${WW_KLOK}`;
         else if (!eerste) sc.probleem = 'het schema heeft geen of meer dan één periode per dag';
         else if (blokken.some((b) => !b.equals(blokken[0]))) sc.probleem = 'niet alle dagen van deze groep hebben hetzelfde schema';
@@ -380,7 +395,8 @@ async function leesAlles() {
         publiceerAlles();
         publiceer(T_KM2, 'online');
         publiceer(`${BASIS}/laatst_gelezen`, new Date().toISOString());
-        if (!ietsWachtend()) zetStatus('OK');
+        if (nacontroleMelding) { zetStatus(nacontroleMelding); nacontroleMelding = null; }
+        else if (!ietsWachtend()) zetStatus('OK');
         log('Gelezen:', INSTELLINGEN.map((s) => `${s.key}=${fmt(s, s.waarde)}`).join(', ') + ', ' +
             SCHEMAS.map((sc) => `${sc.key}=${sc.start !== null ? periodeTekst(sc) : '?'}${sc.probleem ? ` (niet aanpasbaar: ${sc.probleem})` : ''}`).join(', '));
     } catch (e) {
@@ -568,18 +584,37 @@ async function schrijfSchema(sc) {
                 if (!enkelePeriode(blok)) throw new Error(`${dag}: schema heeft geen of meer dan één periode`);
                 dagen.push({ dag, index, blok });
             }
-            // 2. Per dag enkel de eerste 4 bytes (deel 0) schrijven: [begin, einde, 0xFF, 0xFF]
+            // 2. Alle gewijzigde dagen in ÉÉN bulktransactie schrijven (begin, 3 delen per dag, commit).
+            //    Een gewone schrijfopdracht op een schema-blok wordt door de regelaar binnen een minuut
+            //    teruggedraaid; enkel een bevestigde bulktransactie blijft staan (getest op 10/12/2026).
+            const teSchrijven = dagen.filter((d) => !(d.blok[0] === doel.start && d.blok[1] === doel.stop));
+            if (teSchrijven.length) {
+                const c = ctx.connection;
+                const o = { timeout: 2000, tries: 3 };
+                if (!await c.beginBulkValueTransaction(MX_ADRES, 10000, o)) throw new Error('regelaar start geen bulktransactie');
+                try {
+                    for (const d of teSchrijven) {
+                        const nieuw = Buffer.from(d.blok);
+                        nieuw[0] = doel.start;
+                        nieuw[1] = doel.stop;
+                        for (let sub = 0; sub < 3; sub++) {
+                            if (!await c.setBulkValueById(MX_ADRES, d.index | (sub << 16), nieuw.readInt32LE(sub * 4), o)) {
+                                throw new Error(`geen bevestiging van de regelaar (${d.dag}, deel ${sub})`);
+                            }
+                        }
+                    }
+                } catch (e) {
+                    await c.rollbackBulkValueTransaction(MX_ADRES, o).catch(() => {});
+                    throw e;
+                }
+                if (!await c.commitBulkValueTransaction(MX_ADRES, o)) throw new Error('regelaar bevestigt de bulktransactie niet');
+            }
             const res = [];
             for (const d of dagen) {
-                if (d.blok[0] === doel.start && d.blok[1] === doel.stop) { res.push({ dag: d.dag, index: d.index, geschreven: false, ok: true }); continue; }
-                const deel0 = Buffer.from(d.blok.subarray(0, 4));
-                deel0[0] = doel.start;
-                deel0[1] = doel.stop;
-                const w = await ctx.connection.setValueById(MX_ADRES, d.index, deel0.readInt32LE(0), { timeout: 2000, tries: 3, save: opties.opslaan });
-                if (!w) throw new Error(`geen bevestiging van de regelaar (${d.dag})`);
-                const terug = await leesBlok(ctx, d.index);
+                const geschreven = teSchrijven.includes(d);
+                const terug = geschreven ? await leesBlok(ctx, d.index) : d.blok;
                 const p = enkelePeriode(terug);
-                res.push({ dag: d.dag, index: d.index, geschreven: true, ok: !!p && p.start === doel.start && p.stop === doel.stop, terug: terug.toString('hex') });
+                res.push({ dag: d.dag, index: d.index, geschreven, ok: !!p && p.start === doel.start && p.stop === doel.stop, terug: terug.toString('hex') });
             }
             return res;
         }));
@@ -590,10 +625,15 @@ async function schrijfSchema(sc) {
             for (const r of verslag.filter((x) => x.geschreven)) {
                 fs.appendFileSync(path.join(DATA_DIR, 'schrijflog.jsonl'), JSON.stringify({
                     tijd: new Date().toISOString(), instelling: `Wsu${WW_KLOK}_Tag${r.dag}`, index: r.index,
-                    oud: periodeTekst(oud), nieuw: periodeTekst(doel), teruggelezen: r.terug, opgeslagen: opties.opslaan, ok: r.ok,
+                    oud: periodeTekst(oud), nieuw: periodeTekst(doel), teruggelezen: r.terug, methode: 'bulktransactie', ok: r.ok,
                 }) + '\n');
             }
-            const tekst = `${sc.naam}: ${periodeTekst(oud)} -> ${periodeTekst(doel)}${opties.opslaan ? ' (permanent)' : ' (tijdelijk)'}`;
+            if (ok) {
+                // Nacontrole: na NACONTROLE_MS opnieuw lezen en nagaan of de regelaar het schema hield.
+                sc.verwacht = { start: doel.start, stop: doel.stop };
+                setTimeout(leesAlles, NACONTROLE_MS);
+            }
+            const tekst = `${sc.naam}: ${periodeTekst(oud)} -> ${periodeTekst(doel)}`;
             publiceer(`${BASIS}/laatste_wijziging`, tekst.slice(0, 250));
             log(ok ? 'Geschreven:' : 'AFWIJKEND:', tekst);
             if (!ok) zetStatus(`Afwijkend na schrijven: ${tekst}; controleer het schema op de regelaar`);

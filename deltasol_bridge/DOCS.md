@@ -29,7 +29,10 @@ ketel-start minstens 2 K onder ketel-stop, warm water aan minstens 5 °C onder w
 
 Tijden per kwartier (begin 00:00 – 23:45, einde 00:15 – 24:00). Het begin moet vóór het einde liggen;
 wil je de periode verschuiven, pas dan eerst de kant aan die de periode groter maakt.
-Begin en einde worden altijd samen geschreven, voor alle dagen van de groep.
+Begin en einde worden altijd samen geschreven, voor alle dagen van de groep, in één bulktransactie
+(een gewone schrijfopdracht op een schema draait de regelaar binnen een minuut terug). Anderhalve minuut
+na het schrijven leest de app het schema opnieuw (nacontrole); is het teruggevallen, dan staat dat bij Status.
+De optie `permanent_opslaan` geldt niet voor het schema: de regelaar bewaart een bevestigde bulktransactie zelf.
 
 De app past enkel de **eerste periode** aan, en enkel als elke dag van de groep precies één periode heeft
 en alle dagen gelijk zijn. Staat er op de regelaar een ingewikkelder schema (bv. ook een periode 's ochtends,
@@ -68,6 +71,7 @@ waarde terug naar wat de regelaar echt heeft.
 
 ## Versies
 
+- **0.1.4**: schema schrijven via bulktransactie (in 0.1.3 viel de regelaar binnen een minuut terug); nacontrole na 90 s.
 - **0.1.3**: warmwaterschema (begin en einde voor weekdagen en weekend) lezen en aanpassen.
 - **0.1.2**: wijzigingen worden meteen getoond, gebundeld en zo nodig uitgesteld in plaats van geweigerd; log in Europese tijdnotatie.
 - **0.1.1**: warm water (ketel aan/uit) en ketel-bijverwarming toegevoegd, onderlinge controles, log in lokale tijd, `build.yaml` vervangen.
